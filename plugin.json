@@ -1,0 +1,14 @@
+{
+  "name": "flowx-repair-board",
+  "version": "0.3.1",
+  "description": "管理 TAPD 已有缺陷的修复计划、Agent 会话和人工验收，按版本预览提测并核实批次结果。",
+  "entry": "./index.mjs",
+  "client": "./client.js",
+  "registrations": {
+    "requires": ["server", "apps", "projects:tapd", "tapd"],
+    "clientRequires": ["slots", "shell"],
+    "clientServices": ["apps.view.repair-board"],
+    "pages": ["repair-board"],
+    "routes": ["POST /api/repair-board/:action"]
+  }
+}
