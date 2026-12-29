@@ -131,7 +131,12 @@ export function move(card, input, issue) {
       delete card.verified
       // 退回后下一轮必须重新核对原检查项，历史里的送验快照仍保留。
       if (card.plan) card.plan.steps = card.plan.steps.map(step => ({ ...step, done: false }))
-      record(card, 'reject', 'attention', { memo })
+      if (card.lesson) {
+        card.lesson.enabled = false
+        if (input.testFailed === true) card.lesson.testFailed = true
+      }
+      record(card, 'reject', 'attention', { memo, version: versionOf(issue),
+        ...(input.testFailed === true && { testFailed: true, lessonRefs: card.delivery?.lessonRefs }) })
       break
     default:
       throw new BoardError('未知的看板操作')

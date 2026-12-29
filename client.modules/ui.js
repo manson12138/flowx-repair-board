@@ -8,6 +8,7 @@ export const stages = {
 }
 
 export const actions = {
+  handling: '异常处置',
   take: '开始修复', defer: '放回待处理', plan: '更新修复计划',
   manual: '已核对人工提测',
   archive: '归档到本机', restore: '恢复卡片', resend: '重新送验', external: '核实为其他批次',

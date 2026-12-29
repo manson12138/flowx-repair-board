@@ -32,6 +32,7 @@ export async function dispatch(panel, request, project, items, signal, agent) {
     const count = element('strong')
     const selected = new Map()
     const candidates = items.filter(item => ['pending', 'repair', 'attention'].includes(item.stage) &&
+      !item.hold && !item.preparation && !['approve', 'takeover', 'complete', 'candidate', 'revoke'].includes(item.review?.kind) &&
       !item.archived && !item.pending && !item.missing && !item.agent?.open && !item.agent?.uncertain)
     view.body.append(row(field('本地项目', local), field('Agent', provider), field('执行方式', action)),
       caution, field('选择工单（最多 8 张）', filter), count, list, confirmed, accept)
@@ -58,7 +59,6 @@ export async function dispatch(panel, request, project, items, signal, agent) {
           let requested = false
           try {
             // 每张重新检查会话、权限和卡片版本。回执不明确时停止，绝不自动补发。
-            await request('dispatch', { card: reference(item), title: item.title, updated: item.updated })
             const issue = linkFor(project, item.id)
             const tasks = await post('/tasks/issue', issue, signal)
             if (tasks.some(task => task.workspace?.applying)) {
@@ -66,9 +66,15 @@ export async function dispatch(panel, request, project, items, signal, agent) {
             } else if (tasks.some(task => ['queued', 'running'].includes(task.status))) {
               line.append(element('small', 'rb-message', '已有任务，已跳过'))
             } else if (!stopped && !signal.aborted) {
+              const claim = await request('dispatch', { card: reference(item), title: item.title, updated: item.updated, claim: true })
+              if (!claim.batch) throw new Error('未取得分发预留，请确认看板版本')
+              if (stopped || signal.aborted) {
+                line.append(element('small', 'rb-message', '未发出，请在运行队列核实并解除预留'))
+                break
+              }
               requested = true
               await post('/tasks/issue/start', { ...issue, ...destination }, signal)
-              line.append(element('small', 'rb-ok', '已交给 Agent，可在卡片查看会话'))
+              line.append(element('small', 'rb-ok', '已交给 Agent，结束后请在运行队列核实并解除预留'))
             } else break
           } catch (error) {
             line.append(element('small', 'rb-error', requested ? '请先核对 Agent 队列，本次停止后续分发' : error.message))

@@ -22,10 +22,25 @@ export function summarize(tasks) {
     const uncertain = !!task.workspace?.applying && !open
     const merged = typeof task.workspace?.merged === 'string' ? task.workspace.merged.slice(0, 8) : ''
     groups.set(key, { open, created: task.created, waiting: task.waiting,
+      status: task.status, repair: !!task.worktree && !task.undoOf,
       uncertain, title: uncertain ? '需核实合并' : (task.undoOf ? '撤回' : task.worktree ? '修复' : '分析') + ' · ' + result,
       merged, turn: task.turn, failed: uncertain || ['failed', 'interrupted'].includes(task.status) })
   }
   return groups
+}
+
+// 仅比较当前轮次末尾连续三条失败活动。命令和输出留在事件内，不写入卡片或用于自动撤销。
+export function repeatedFailure(turn) {
+  if (turn?.status !== 'running' || !Array.isArray(turn.items)) return false
+  const recent = []
+  for (let i = turn.items.length - 1; i >= 0 && recent.length < 3; i--) {
+    const item = turn.items[i]
+    if (item?.type !== 'activity' || !item.id) return false
+    if (item.status !== 'failed' || !item.text || !item.detail || !Number.isInteger(item.exitCode) || !item.exitCode) return false
+    recent.push(item)
+  }
+  return recent.length === 3 && new Set(recent.map(item => item.id)).size === 3 &&
+    recent.every(item => item.exitCode === recent[0].exitCode && item.text === recent[0].text && item.detail === recent[0].detail)
 }
 
 export function observeAgent(ctx, signal, update) {
@@ -43,9 +58,13 @@ export function observeAgent(ctx, signal, update) {
       const data = await response.json()
       if (signal.aborted) return
       const current = summarize(data.tasks)
+      for (const [key, item] of current) {
+        const prior = summary.get(key)
+        if (item.open && prior?.turn === item.turn) item.repeated = prior?.repeated
+      }
       if (!connected || current.size !== summary.size || [...current].some(([key, item]) => {
         const old = summary.get(key)
-        return old?.turn !== item.turn || old?.title !== item.title || old?.merged !== item.merged
+        return old?.created !== item.created || old?.turn !== item.turn || old?.title !== item.title || old?.merged !== item.merged
       })) {
         connected = true
         summary = current
@@ -74,9 +93,29 @@ export function observeAgent(ctx, signal, update) {
     const stream = new EventSource('/api/agent/events')
     stream.addEventListener('open', schedule)
     stream.addEventListener('refresh', schedule)
+    stream.addEventListener('turn', event => {
+      if (document.hidden || !summary.size) return
+      let turn
+      try { turn = JSON.parse(event.data)?.turn } catch { return }
+      if (!turn?.id) return
+      for (const task of summary.values()) {
+        if (!task.open || task.turn !== turn.id) continue
+        const repeated = repeatedFailure(turn)
+        if (repeated !== Boolean(task.repeated)) {
+          task.repeated = repeated
+          update()
+        }
+        break
+      }
+    })
     signal.addEventListener('abort', () => { clearTimeout(next); stream.close() }, { once: true })
   }
-  return { mount, refresh, connected: () => connected, get: (project, id) => summary.get(project + '/' + id) }
+  // 仅导航至项目，不覆盖已有草稿，不创建任务或发送消息。
+  function openProject(project) {
+    if (!ctx.shell.pages().includes('agent')) throw new Error('Agent 页面未启用，请手动打开项目')
+    return ctx.shell.navigate('agent', { project })
+  }
+  return { mount, refresh, openProject, connected: () => connected, get: (project, id) => summary.get(project + '/' + id) }
 }
 
 // 真实执行只影响展示，不会替用户验收或改变提测资格。
@@ -88,14 +127,14 @@ export function columnFor(item) {
 
 export function nextAction(item) {
   if (item.pending || item.archived) return ''
-  if (item.agent?.uncertain || (item.agent?.open && columnFor(item) === 'repair')) return 'agent'
+  if (item.preparation || item.hold || item.agent?.uncertain || (item.agent?.open && columnFor(item) === 'repair')) return 'agent'
   return { pending: 'take', repair: 'send', verification: 'verify', verified: 'undo',
     attention: 'take', submitted: 'reject' }[item.stage]
 }
 
 // 拖动只提出合法的阶段变化。需要证据的操作依然打开原有表单，远程流转只能通过批次确认。
 export function dropAction(item, stage) {
-  if (item.pending || item.archived || item.missing || item.agent?.uncertain || item.agent?.open) return ''
+  if (item.preparation || item.hold || item.pending || item.archived || item.missing || item.agent?.uncertain || item.agent?.open) return ''
   const moves = {
     pending: { repair: 'take', verification: 'send' },
     repair: { pending: 'defer', verification: 'send' },

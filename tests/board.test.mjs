@@ -150,7 +150,7 @@ test('目标必须来自当前工单且为提测用途，禁止终态和直接�
   issue.transitions.push({ id: 'closed', to: '已关闭' }, { id: 'done', to: '已提测' })
   const choices = await request('targets', { issue: '11' })
   assert.deepEqual(choices.choices, [{ id: 'testing', to: '已提测' }])
-  const settings = { repository: '', assignee: '', issue: '11' }
+  const settings = { local: '', revision: 0, settingsRevision: 0, assignee: '', issue: '11' }
   assert.ok((await request('settings', { ...settings, target: '已关闭' })).problem)
   assert.ok((await request('settings', { ...settings, destination: 'closed', label: '已关闭' })).problem)
   assert.ok((await request('settings', { ...settings, destination: 'testing', label: '待测试' })).problem)
@@ -248,7 +248,7 @@ test('预览后更改项目提测目标会作废旧清单，禁止复用旧状�
   const input = await prepare(['11'])
   tickets.get('12').transitions = [{ id: 'review', to: '待测试' }]
   const settings = await request('settings', {
-    repository: '', assignee: '', issue: '12', destination: 'review', label: '待测试',
+    local: '', revision: 0, settingsRevision: 0, assignee: '', issue: '12', destination: 'review', label: '待测试',
   })
   assert.ok(settings.saved)
   assert.ok((await request('submit', input)).problem)
@@ -407,4 +407,244 @@ test('修复看板始终注册 Apps 视图，顶部仅接受明确固定', async
     assert.equal(typeof views.get('apps.view.repair-board'), 'function')
     assert.deepEqual(pages, pinned === true ? ['repair-board'] : [])
   }
+})
+
+test('认可独立于送验和提测，拒绝过期窗口及其他提交，撤销后需要重审', async () => {
+  const { request, calls } = await fixture()
+  const { version } = await request('detail', { card: { id: '11' } })
+  const decide = (revision, kind) => request('decision', {
+    card: { id: '11', revision }, version, kind, commit: 'abcdef1', memo: '示例方案', evidence: '仅核对源码', checked: true,
+  })
+  assert.ok((await decide(0, 'candidate')).saved)
+  assert.ok((await decide(0, 'approve')).problem)
+  assert.ok((await decide(1, 'approve')).saved)
+  const sent = revision => request('move', {
+    card: { id: '11', revision }, version, move: 'send', commit: 'abcdef2', memo: '示例说明',
+  })
+  assert.ok((await sent(2)).problem)
+  assert.ok((await decide(2, 'revoke')).saved)
+  assert.ok((await sent(3)).problem)
+  const { card } = await request('detail', { card: { id: '11' } })
+  assert.equal(card.stage, 'pending')
+  assert.deepEqual(card.reviews.map(entry => entry.kind), ['candidate', 'approve', 'revoke'])
+  assert.deepEqual(calls, [])
+})
+
+test('接管待验收工单时撤销原依据，人工完成保留历史并禁止重复派发', async () => {
+  const { request, local, tickets, calls } = await fixture()
+  await local('11', 'send')
+  const { version } = await request('detail', { card: { id: '11' } })
+  const taken = await request('decision', { card: { id: '11', revision: 1 }, version, kind: 'takeover', checked: true })
+  assert.ok(taken.saved)
+  const card = { id: '11', revision: taken.revision }
+  assert.ok((await request('dispatch', { card, ...tickets.get('11') })).problem)
+  const done = await request('decision', { card, version, kind: 'complete', outcome: '已解决', commit: 'fedcba9' })
+  assert.ok(done.saved)
+  const result = await request('detail', { card })
+  assert.equal(result.card.stage, 'attention')
+  assert.equal(result.card.reviews.at(-1).commit, 'fedcba9')
+  assert.equal(result.card.history.at(-1).action, 'reject')
+  assert.deepEqual(calls, [])
+})
+
+test('工单变化后不能认可旧候选', async () => {
+  const { request, tickets } = await fixture()
+  const card = { id: '11', revision: 0 }
+  const first = await request('detail', { card })
+  const input = { card, version: first.version, commit: 'ab12345', evidence: '示例验证', memo: '示例方案', checked: true }
+  assert.ok((await request('decision', { ...input, kind: 'candidate' })).saved)
+  tickets.get('11').description = '补充场景'
+  const current = await request('detail', { card })
+  assert.ok((await request('decision', { ...input, card: { ...card, revision: 1 }, version: current.version, kind: 'approve' })).problem)
+})
+
+test('送验绑定已认可候选的经验，普通退回不计入关联来源的测试打回数', async () => {
+  for (const testFailed of [true, false]) {
+    const { request, ctx, calls } = await fixture()
+    const { version } = await request('detail', { card: { id: '11' } })
+    const change = (action, revision, data) => request(action, {
+      card: { id: '11', revision }, version, commit: 'abc1234', memo: '复测结果', checked: true, ...data,
+    })
+    assert.ok((await change('decision', 0, { kind: 'candidate', evidence: '示例依据' })).saved)
+    // 模拟托管回传，引用来源只由服务端保存。
+    const [key, stored] = ctx.storage.entries('').find(([name]) => name.endsWith('/11'))
+    Object.assign(stored.reviews[0], { batch: 'batch', lessonRefs: [{ id: '12', version: 'sample' }] })
+    ctx.storage.set(key, stored)
+    ctx.storage.set(key.slice(0, -2) + '12', { revision: 1, stage: 'pending', history: [],
+      lesson: { enabled: true, version: 'sample', tag: '布局', text: '核对窗口宽度' } })
+    assert.ok((await change('lesson', 1, { tag: '布局', text: '核对可用空间', enabled: true })).saved)
+    assert.ok((await change('decision', 2, { kind: 'approve' })).saved)
+    assert.ok((await change('move', 3, { move: 'send' })).saved)
+    assert.ok((await change('move', 4, { move: 'reject', testFailed })).saved)
+    const { items } = await request('board')
+    const source = items.find(item => item.id === '12')
+    const target = items.find(item => item.id === '11')
+    assert.equal(target.lesson.enabled, false)
+    assert.equal(Boolean(target.testFailed), testFailed)
+    assert.equal(source.lesson.enabled, true)
+    assert.deepEqual(source.lessonFeedback, { issued: 1, failed: testFailed ? ['11'] : [] })
+    assert.deepEqual(calls, [])
+  }
+})
+
+test('同一项目不能把一个候选提交关联到两张工单', async () => {
+  const { request } = await fixture()
+  async function candidate(id) {
+    const card = { id, revision: 0 }
+    const { version } = await request('detail', { card })
+    return request('decision', { card, version, kind: 'candidate', commit: 'abc1234', memo: '示例方案', evidence: '仅核对源码', checked: true })
+  }
+  assert.ok((await candidate('11')).saved)
+  assert.ok((await candidate('12')).problem)
+})
+
+test('批量集成只接受本地生成并明确认可的唯一候选', async () => {
+  const { request } = await fixture()
+  const card = { id: '11', revision: 0 }
+  const { version } = await request('detail', { card })
+  const commit = 'a'.repeat(40)
+  const row = { id: '11', revision: 2, commit }
+  assert.ok((await request('decision', { card, version, commit, kind: 'candidate', memo: '演示', evidence: '源码', checked: true })).saved)
+  assert.ok((await request('decision', { card: { ...card, revision: 1 }, version, commit, kind: 'approve', checked: true })).saved)
+  for (const input of [{ cards: [row] }, { cards: [row, row], checked: true }, { cards: [row], checked: true }]) {
+    assert.ok((await request('integrate', input)).problem)
+  }
+  assert.ok((await request('recoverIntegration', { card: row })).problem)
+})
+
+test('复盘只发送已确认节选，未绑定仓库，草稿不能直接启用', async () => {
+  const { request, ctx } = await fixture()
+  const calls = []
+  ctx.agents = {
+    checkWorkflow() {}, requiredApp() {},
+    async call(input) {
+      calls.push(input)
+      return { text: JSON.stringify({ finding: '保留已有入口', uncertainty: '缺少运行证据', lesson: '先核对共用组件' }) }
+    },
+  }
+  const card = { id: '11', revision: 0 }
+  const { version } = await request('detail', { card })
+  assert.ok((await request('decision', { card, version, kind: 'takeover', checked: true })).saved)
+  card.revision++
+  assert.ok((await request('decision', { card, version, kind: 'complete', outcome: '已解决', memo: '未选中的人工说明' })).saved)
+  card.revision++
+  const input = { card, candidate: '', result: '+demo', explanation: '仅保留关键变化', checked: true }
+  for (const change of [{ checked: false }, { result: 'x'.repeat(24001) }, { explanation: '' }, { result: '' }]) {
+    assert.ok((await request('compareLesson', { ...input, ...change })).problem)
+  }
+  assert.equal(calls.length, 0)
+  const result = await request('compareLesson', input)
+  assert.equal(result.lesson, '先核对共用组件')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].project, undefined)
+  assert.equal(calls[0].worktree, false)
+  assert.doesNotMatch(calls[0].text, /未选中的人工说明|示例复现说明/)
+  assert.ok((await request('lesson', { card, compared: true, tag: '', text: result.lesson, enabled: true })).saved)
+  const stored = (await request('detail', { card })).card.lesson
+  assert.equal(stored.draft, true)
+  assert.equal(stored.enabled, false)
+  assert.ok((await request('compareLesson', input)).problem)
+  assert.equal(calls.length, 1)
+})
+
+test('手动分发先取得独占预留，旧窗口和错误批次不能覆盖，解除后不自动重派', async () => {
+  const { request, tickets, calls } = await fixture()
+  const { title, updated } = tickets.get('11')
+  const input = { card: { id: '11', revision: 0 }, title, updated, claim: true }
+  const { batch } = await request('dispatch', input)
+  assert.ok(batch)
+  assert.ok((await request('dispatch', input)).problem)
+  const card = { id: '11', revision: 1 }
+  assert.ok((await request('dispatch', { ...input, card })).problem)
+  assert.ok((await request('release', { card, batch: 'obsolete', checked: true })).problem)
+  assert.equal((await request('release', { card, batch, checked: true })).saved, true)
+  const item = (await request('board')).items.find(row => row.id === card.id)
+  assert.equal(item.preparation, undefined)
+  assert.equal(item.stage, 'repair')
+  assert.deepEqual(calls, [])
+})
+
+test('接管材料保留说明并只要求分析，远端更新后拒绝旧窗口复制', async () => {
+  const { request, tickets, calls } = await fixture()
+  const { version, issue } = await request('detail', { card: { id: '11' } })
+  const result = await request('decision', { version, card: { id: '11', revision: 0 },
+    kind: 'takeover', checked: true, memo: '优先核对共享布局' })
+  const data = { card: { id: '11', revision: result.revision }, title: issue.title, updated: issue.updated }
+  const { text } = await request('brief', data)
+  assert.match(text, /^先只读分析/)
+  assert.match(text, /优先核对共享布局/)
+  assert.doesNotMatch(text, /同一会话最小修改/)
+  tickets.get('11').updated = 'v2'
+  assert.ok((await request('brief', data)).problem)
+  assert.deepEqual(calls, [])
+})
+
+test('扫码登录在详情与调度均提示 API，异常处置按仓库和类型展示，可停止引用', async () => {
+  const { request, ctx, local } = await fixture()
+  assert.match((await request('board')).automation.mediaNotice, /扫码登录.*API 登录/)
+  assert.match((await request('detail', { card: { id: '11' } })).mediaNotice, /API 登录/)
+  const { version } = await request('detail', { card: { id: '11' } })
+  for (const id of ['11','12']) await local(id, 'take')
+  const entries = ctx.storage.entries('')
+  for (const [key, card] of entries) {
+    if (!key.endsWith('/11') && !key.endsWith('/12')) continue
+    card.preparation = { version, run: 'sample', batch: key.slice(-2), phase: 'check', interruption: 'repeat', local: 'fixture' }
+    ctx.storage.set(key, card)
+  }
+  const item = async id => (await request('board')).items.find(row => row.id === id)
+  const first = await item('11')
+  assert.equal(first.preparation.executing, false)
+  const input = { card: { id: '11', revision: first.revision }, batch: '11', checked: true, reuse: true }
+  assert.ok((await request('release', input)).problem)
+  assert.ok((await request('release', { ...input, handling: '先确认是否缺少运行条件' })).saved)
+  const next = await item('12')
+  assert.equal(next.advice.length, 1)
+  assert.equal(next.advice[0].id, '11')
+  const [key, card] = ctx.storage.entries('').find(([name]) => name.endsWith('/12'))
+  for (const change of [{ interruption: 'budget' }, { local: 'other' }]) {
+    ctx.storage.set(key, { ...card, preparation: { ...card.preparation, ...change } })
+    assert.deepEqual((await item('12')).advice, [])
+  }
+  ctx.storage.set(key, card)
+  const released = await item('11')
+  assert.ok(released.hold)
+  assert.ok((await request('disableHandling', { card: { id: '11', revision: released.revision },
+    checked: true, batch: '11', at: released.handling.at })).saved)
+  assert.deepEqual((await item('12')).advice, [])
+  assert.equal((await item('11')).handling.memo, '先确认是否缺少运行条件')
+  for (const kind of ['takeover', 'complete']) {
+    const revision = (await item('11')).revision
+    assert.ok((await request('decision', { card: { id: '11', revision }, version, checked: true,
+      kind, outcome: '已解决', memo: '先核对共享配置' })).saved)
+  }
+  assert.equal((await item('11')).lesson.draft, true)
+  assert.equal((await item('11')).lesson.enabled, false)
+})
+
+test('项目与调度双向共享仓库，拒绝失效绑定与过期窗口，更换仓库后必须重新授权', async () => {
+  const { ctx, request, calls } = await fixture()
+  ctx.agents = { checkWorkflow({ project, issue }) {
+    if (issue.project !== '42' || !['first', 'second'].includes(project)) return '绑定失效'
+  } }
+  ctx.definitions = { get: () => ({}), load: () => ({ graph: { nodes: [{ type: 'repair.run', config: { project: '42' } }] } }) }
+  const base = { revision: 0, settingsRevision: 0, assignee: '示例处理人', local: 'first' }
+  assert.ok((await request('settings', { ...base, local: 'invalid' })).problem)
+  assert.ok((await request('settings', base)).saved)
+  const first = await request('board')
+  assert.equal(first.automation.local, 'first')
+  assert.equal(first.automation.enabled, false)
+  assert.ok((await request('automation', { revision: first.automation.revision, operation: 'save', checked: true,
+    owner: base.assignee, local: 'second', workflow: 'demo', status: '待处理', titleContains: '示例',
+    limit: 2, concurrency: 1, enabled: true })).saved)
+  const next = await request('board')
+  assert.equal(next.automation.local, 'second')
+  assert.ok((await request('settings', { ...base, settingsRevision: 1, revision: first.automation.revision })).problem)
+  assert.ok((await request('settings', { ...base, settingsRevision: 1, revision: next.automation.revision })).saved)
+  const after = await request('board')
+  assert.equal(after.automation.workflow, 'demo')
+  assert.equal(after.automation.enabled, false)
+  assert.equal(after.automation.assignee, undefined)
+  assert.equal(after.automation.local, 'first')
+  assert.ok((await request('settings', { ...base, revision: after.automation.revision })).problem)
+  assert.deepEqual(calls, [])
 })

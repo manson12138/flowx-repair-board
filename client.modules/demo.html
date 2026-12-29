@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>修复看板 · 本地演示</title>
+<style>
+/* 单独预览时由浏览器系统色补齐宿主主题变量。插件内仍使用宿主主题。 */
+:root {
+  color-scheme: light dark;
+  --fx-ink:CanvasText; --fx-label:CanvasText; --fx-panel:Canvas; --fx-canvas:Canvas; --fx-input:Field;
+  --fx-panel-2:color-mix(in srgb,CanvasText 4%,Canvas); --fx-bg:var(--fx-panel-2);
+  --fx-border:color-mix(in srgb,CanvasText 13%,Canvas); --fx-border-strong:color-mix(in srgb,CanvasText 22%,Canvas);
+  --fx-muted:color-mix(in srgb,CanvasText 68%,Canvas); --fx-accent:color-mix(in srgb,LinkText 74%,CanvasText); --fx-blue:LinkText; --fx-focus:Highlight;
+  --fx-tint:color-mix(in srgb,LinkText 9%,Canvas); --fx-red:color-mix(in srgb,red 62%,CanvasText); --fx-red-bg:Mark;
+  --fx-amber:color-mix(in srgb,darkorange 59%,CanvasText); --fx-green:color-mix(in srgb,seagreen 76%,CanvasText);
+  --fx-shadow-deep:color-mix(in srgb,CanvasText 15%,transparent); --fx-shadow:var(--fx-shadow-deep);
+}
+body { margin:0; height:100dvh; font:14px/1.6 system-ui,sans-serif }
+button { font:inherit; color:inherit; cursor:pointer }
+.fx-btn { background:var(--fx-panel); border:1px solid var(--fx-border-strong); padding:6px 11px; border-radius:7px }
+.fx-btn-ghost { background:transparent; border-color:transparent }
+.fx-btn-primary { background:var(--fx-accent); color:var(--fx-panel); border-color:transparent }
+.fx-btn:hover { border-color:var(--fx-focus) }
+.fx-btn:disabled { opacity:.5; cursor:default }
+@media (prefers-color-scheme:dark) {
+  :root { --fx-green:color-mix(in srgb,seagreen 54%,CanvasText) }
+}
+main { padding:6vw }
+</style>
+<body>
+<main id="repair-board-preview"><h1>修复看板 · 演示</h1><p>请通过本地静态服务打开演示页，直接双击文件时浏览器可能无法加载模块。</p></main>
+<script type="module" src="./preview.js"></script>
+</body>
+</html>

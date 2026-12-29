@@ -1,3 +1,7 @@
+import { incidentLabels } from './lessons.js'
+import { issueMaterials } from './materials.js'
+import { projectChoice, automationSettings, runControls, checkRun } from './automation.js'
+import { reviewForm, reviewHistory, comparePatches, integrateApproved } from './review.js'
 import { dispatch } from './dispatch.js'
 import { inspector } from './inspector.js'
 import { element, row, button, checkbox, field, reference, ticket, when, stages, actions, choice, ownersOf, tapdLink } from './ui.js'
@@ -23,11 +27,16 @@ function section(title, ...content) {
 }
 
 // 只有文字节点接收外部内容，缺陷描述和本地验收记录始终以纯文本展示。
-function history(form, card) {
+function history(form, card, disable) {
+  reviewHistory(form, card)
   form.append(element('h3', '', '移卡记录 · ' + card.history.length))
   for (const event of [...card.history].reverse()) {
     const line = section(actions[event.action],
       element('small', '', when(event.at) + ' · ' + stages[event.from][0] + ' → ' + stages[event.stage][0]))
+    if (event.action === 'handling') {
+      line.append(element('strong', '', incidentLabels[event.kind] + ' · ' + event.result))
+      if (event.reuse && disable) line.append(button('停止引用这条处置建议', () => disable(event)))
+    }
     if (event.remote) line.append(element('small', '', 'TAPD · ' + event.remote))
     if (event.release) line.append(element('span', '', (event.action === 'external' ? '原申请版本 · ' : '本地版本 · ') + event.release + ' → ' + event.destination.to))
     if (event.plan) {
@@ -37,13 +46,17 @@ function history(form, card) {
     }
     if (event.checklist?.length) line.append(element('small', '', '已核对 · ' + event.checklist.join('、')))
     if (event.commit) line.append(element('code', '', event.commit))
+    if (event.testFailed) {
+      line.append(element('strong', 'rb-message', '测试打回'))
+      if (event.lessonRefs?.length) line.append(element('small', '', '本次送验关联经验 · ' + event.lessonRefs.map(ref => '#' + ref.id).join('、')))
+    }
     if (event.batch) line.append(element('small', '', '批次 · ' + event.batch.slice(0, 8)))
     if (event.memo) line.append(element('span', '', event.memo))
     form.append(line)
   }
 }
 
-export function dialogs(dialog, request, reload, clearSelection, project, agent, signal) {
+export function dialogs(dialog, request, reload, clearSelection, project, agent, signal, demo = false) {
   let locked = false
   let unmount
   function cleanup() {
@@ -51,7 +64,7 @@ export function dialogs(dialog, request, reload, clearSelection, project, agent,
     unmount = undefined
     dialog.classList.remove('rb-inspector')
   }
-  dialog.onclose = () => { if (!dialog.open) cleanup() }
+  dialog.onclose = () => { if (!dialog.open) { cleanup(); dialog.replaceChildren() } }
   dialog.oncancel = event => { if (locked) event.preventDefault() }
 
   // 模态框执行写操作时冻结按钮，失败时保留填写内容，便于核对。
@@ -77,7 +90,7 @@ export function dialogs(dialog, request, reload, clearSelection, project, agent,
       const controls = [...form.elements].filter(item => !item.disabled)
       for (const node of controls) node.disabled = true
       try {
-        await work()
+        return await work()
       } catch (error) {
         alert.textContent = error.message
         alert.scrollIntoView({ block: 'nearest' })
@@ -86,57 +99,195 @@ export function dialogs(dialog, request, reload, clearSelection, project, agent,
         for (const node of controls) node.disabled = false
       }
     }
-    function action(label, work, style = 'fx-btn-primary') {
-      const control = button(label, () => run(work), style)
+    function action(label, work, style = 'fx-btn-primary', afterSave) {
+      const control = button(label, async () => {
+        const refreshed = await run(work)
+        if (refreshed && afterSave && !signal.aborted && !dialog.open) afterSave(refreshed)
+      }, style)
       footer.append(control)
       return control
     }
     async function saved(path, data, message) {
       await request(path, data)
       dialog.close()
-      await reload(message)
+      // 接管与完成会让工单离开原列表，刷新后跟随同一张工单到下一步。
+      const focus = path === 'decision' && ['takeover', 'complete'].includes(data.kind)
+        ? { page: data.kind === 'takeover' ? 3 : 5, id: data.card.id, kind: data.kind } : undefined
+      return reload(message, focus)
     }
-    return { body, footer, action, saved, run, close }
+    // 在尚未保存时返回同一次只读检查，保留滚动位置和触发按钮。
+    function remember() {
+      const offset = dialog.scrollTop
+      const trigger = document.activeElement
+      return () => {
+        if (locked || !dialog.open) return
+        cleanup()
+        dialog.replaceChildren(form)
+        dialog.scrollTop = offset
+        if (form.contains(trigger)) trigger.focus({ preventScroll: true })
+      }
+    }
+    function returnLink(back) {
+      const link = button('返回检查', back, 'fx-btn-ghost')
+      heading.insertBefore(link, close)
+      form.addEventListener('input', () => { link.textContent = '放弃并返回检查' }, { once: true })
+    }
+    return { body, footer, action, saved, run, close, request, remember, returnLink, dismiss: () => dialog.close() }
   }
 
-  function settings(config, items) {
-    const { body, action, saved } = panel('项目设置')
-    const repo = input(config.repository, 120)
+  // 只展示当前目录中的缺陷。搜索不访问 TAPD，选中后才读取该单可直达的提测目标。
+  function targetPicker(items, target) {
+    const advanced = element('details', 'rb-advanced')
+    const picker = element('details', 'rb-picker')
+    const label = element('summary', '', '选择参考缺陷')
+    const search = element('input')
+    search.type = 'search'
+    search.placeholder = '搜索编号或标题'
+    search.setAttribute('aria-label', search.placeholder)
+    const results = element('div', 'rb-results')
+    const message = element('small', '', '选择一张提测前的缺陷查询可达状态，不会修改工单。')
+    message.setAttribute('role', 'status')
+    const choices = items.filter(item => !item.missing)
+    let sequence = 0
+    async function select(item) {
+      const version = ++sequence
+      label.textContent = ticket(item)
+      picker.open = false
+      label.focus({ preventScroll: true })
+      target.options.length = 1
+      target.disabled = true
+      target.dataset.issue = item.id
+      message.textContent = '正在读取可达状态…'
+      try {
+        const data = await request('targets', { issue: item.id })
+        if (sequence !== version || !picker.isConnected) return
+        for (const entry of data.choices) {
+          const option = new Option(entry.to + ' · ' + entry.id, entry.id)
+          option.dataset.name = entry.to
+          target.add(option)
+        }
+        target.disabled = !data.choices.length
+        message.textContent = '当前状态 · ' + data.status + (data.choices.length ? '，请选择提测目标' :
+          '，没有可直接到达的提测目标，请先在 TAPD 核对中间步骤或权限')
+      } catch (error) {
+        if (version === sequence) message.textContent = error.message
+      }
+    }
+    function filter() {
+      const query = search.value.trim().toLowerCase()
+      const matches = choices.filter(item => ticket(item).toLowerCase().includes(query))
+      const fragment = document.createDocumentFragment()
+      for (const item of matches.slice(0, 80)) {
+        const pick = button(ticket(item), () => select(item))
+        pick.className = 'rb-result'
+        pick.append(element('small', '', item.status || ''))
+        fragment.append(pick)
+      }
+      if (!matches.length) fragment.append(element('small', '', choices.length ? '没有匹配的工单' : '请先同步 TAPD'))
+      if (matches.length > 80) fragment.append(element('small', '', '仅显示前 80 张，请搜索编号或标题缩小范围'))
+      results.replaceChildren(fragment)
+      results.scrollTop = 0
+    }
+    search.oninput = filter
+    picker.ontoggle = () => {
+      if (!picker.open) return
+      search.value = ''
+      filter()
+      search.focus({ preventScroll: true })
+      picker.scrollIntoView({ block: 'nearest' })
+    }
+    search.onkeydown = event => {
+      if (event.isComposing) return
+      if (event.key === 'Enter' || event.key === 'ArrowDown') {
+        event.preventDefault()
+        const first = results.querySelector('button')
+        if (event.key === 'Enter') first?.click()
+        else first?.focus()
+      }
+    }
+    picker.onkeydown = event => {
+      if (results.contains(event.target) && ['ArrowDown', 'ArrowUp'].includes(event.key)) {
+        event.preventDefault()
+        if (event.key === 'ArrowDown') event.target.nextElementSibling?.focus()
+        else (event.target.previousElementSibling || search).focus()
+        return
+      }
+      if (event.key !== 'Escape' || !picker.open || event.isComposing) return
+      event.preventDefault()
+      picker.open = false
+      label.focus({ preventScroll: true })
+    }
+    advanced.ontoggle = () => {
+      if (advanced.open) advanced.scrollIntoView({ block: 'nearest' })
+    }
+    target.disabled = true
+    picker.append(label, search, results)
+    advanced.append(element('summary', '', '高级设置 · 更改提测目标'), element('strong', '', '参考缺陷'),
+      picker, message, field('项目提测目标', target))
+    return advanced
+  }
+
+  // 项目与成员独立加载，宿主暂不可用时保留现有选择，仍允许编辑其余配置。
+  function settings(board, guide) {
+    const { settings: config, items, automation } = board
+    const view = panel('项目设置')
+    const { body, action, saved, returnLink } = view
+    if (guide?.back) returnLink(guide.back)
+    if (guide?.key) body.append(element('small', 'rb-guide', '继续「' + guide.title + '」前，请先选好代码项目和具体处理人。'))
+    body.classList.add('rb-settings')
+    const key = project()
+    const picker = projectChoice(view, board, key, signal)
+    const repo = picker.select
     const names = new Set(items.flatMap(ownersOf))
     if (config.assignee && config.assignee !== '@unassigned') names.add(config.assignee)
     const owner = choice('默认处理人', [['', '全部处理人'], ['@unassigned', '未指派'],
       ...[...names].sort().map(name => [name, name])], config.assignee || '')
-    const sample = input('', 32)
-    sample.placeholder = '输入一张处于提测前状态的缺陷编号'
+    const allow = checkbox('允许工作流按默认处理人预留工单', config.allowPreparation === true)
+    allow.classList.add('rb-reserve')
+    allow.firstChild.setAttribute('role', 'switch')
+    function updateOwner() {
+      allow.firstChild.disabled = !owner.value || owner.value === '@unassigned'
+      if (allow.firstChild.disabled) allow.firstChild.checked = false
+    }
+    owner.onchange = updateOwner
+    updateOwner()
     const target = choice('可达提测目标', [['', '保留当前设置']], '')
-    const message = element('small', '', '仅支持直达提测目标，其他流转请在 TAPD 完成。')
-    const read = button('读取可达状态', async () => {
-      read.disabled = true
-      target.options.length = 1
-      message.textContent = '获取工作流中…'
-      const id = sample.value.trim()
-      try {
-        const data = await request('targets', { issue: id })
-        if (id !== sample.value.trim()) return
-        for (const item of data.choices) {
-          const option = new Option(item.to + ' · ' + item.id, item.id)
-          option.dataset.name = item.to
-          target.add(option)
-        }
-        message.textContent = '当前状态 · ' + data.status + (data.choices.length ? '，请选择提测目标' :
-          '，没有可直接到达的提测目标，请先在 TAPD 核对中间步骤或权限')
-      } catch (error) {
-        message.textContent = error.message
-      } finally {
-        read.disabled = false
-      }
-    })
-    sample.oninput = () => { target.options.length = 1 }
-    body.append(field('代码项目（仅用于标记）', repo), field('默认处理人', owner),
+    const memberHint = element('small')
+    memberHint.hidden = true
+    body.append(picker.root, field('默认处理人', owner), memberHint, allow,
+      element('small', '', '选择具体处理人后可开启。关闭后暂停新预留，已有任务仍由宿主管理。'),
       element('strong', '', '提测目标 · ' + config.target + (config.targetId ? ' · ' + config.targetId : '（默认）')),
-      field('参考缺陷', sample), read, field('项目提测目标', target), message)
-    action('保存设置', () => saved('settings', { repository: repo.value, assignee: owner.value,
-      issue: sample.value.trim(), destination: target.value, label: target.selectedOptions[0]?.dataset.name || '' }, '项目设置已保存'))
+      targetPicker(items, target))
+    void fetch('/api/apps/tapd/options', {
+      method: 'POST', signal, headers: { 'content-type': 'application/json', 'x-flowx-apps': '1' },
+      body: JSON.stringify({ project: key, kind: 'bug', field: 'assignee' }),
+    }).then(async response => {
+      if (!response.ok) throw new Error()
+      const data = await response.json()
+      if (!body.isConnected || signal.aborted) return
+      for (const member of data.items) {
+        if (!member.value || names.has(member.value)) continue
+        names.add(member.value)
+        owner.add(new Option(member.label || member.value, member.value))
+      }
+    }).catch(() => {
+      memberHint.hidden = false
+      memberHint.textContent = '暂时无法读取项目成员，已列出工单中的处理人。'
+    })
+    action(guide?.key ? '保存并继续' : '保存设置', () => {
+      picker.validate()
+      if (guide?.key && (!repo.value || !owner.value || owner.value === '@unassigned')) {
+        throw new Error('请选择代码项目和具体处理人')
+      }
+      return saved('settings', {
+        local: repo.value, revision: automation.revision, settingsRevision: config.revision ?? 0,
+        assignee: owner.value, allowPreparation: allow.firstChild.checked,
+        issue: target.dataset.issue || '', destination: target.value, label: target.selectedOptions[0]?.dataset.name || '',
+      }, '项目设置已保存')
+    }, 'fx-btn-primary', guide?.key ? refreshed => {
+      // 保存后旧快照已失效，使用重新读取的版本进入调度设置。
+      void automationSettings(panel, refreshed, key, signal, { ...guide, back: undefined })
+    } : undefined)
   }
 
   function reconcile(view, issue, card, ref, version) {
@@ -165,7 +316,7 @@ export function dialogs(dialog, request, reload, clearSelection, project, agent,
     const { body, run } = panel('缺陷详情')
     body.append(element('small', '', '正在读取 TAPD…'))
     return run(async () => {
-      const { issue, card, version, changes, terminal, archived, handoff } = await request('detail', { card: reference(item) })
+      const { issue, card, version, changes, terminal, archived, handoff, mediaNotice } = await request('detail', { card: reference(item) })
       const ref = { id: issue.id, revision: card.revision }
       const view = panel(ticket(issue))
       if (item.revision !== undefined && item.revision !== card.revision) {
@@ -173,16 +324,24 @@ export function dialogs(dialog, request, reload, clearSelection, project, agent,
         initial = 'history'
       }
       dialog.classList.add('rb-inspector')
-      const sheet = inspector(view, { issue, card, version, archived }, initial, agent.mount, project(), history)
+      const sheet = inspector(view, { issue, card, version, archived }, initial, agent.mount, project(), (form, value) =>
+        history(form, value, event => view.run(() => view.saved('disableHandling', {
+          card: ref, batch: event.batch, at: event.at, checked: true,
+        }, '已停止引用，保留本单处置历史'))))
       const info = sheet.info
       if (item.agent?.open) info.append(element('strong', 'rb-message', 'Agent 仍在执行，请先核对会话进度。移卡只会更新本地阶段。'))
       info.append(tapdLink(project(), issue.id))
       info.append(row(element('span', 'rb-badge', stages[card.stage][0]), element('span', '', 'TAPD · ' + issue.status)),
         element('small', '', '处理人 · ' + (issue.assignee || '未指派') + '　更新于 ' + (issue.updated || '未知')))
       if (issue.transitions?.length) info.append(element('small', '', '当前可达状态 · ' + issue.transitions.map(item => item.to).join('、')))
-      if (issue.description) info.append(element('div', 'rb-note', issue.description))
+      const materials = issueMaterials(issue.description)
+      if (materials.text) info.append(element('div', 'rb-note', materials.text))
+      if (mediaNotice) info.append(element('strong', 'rb-message', mediaNotice))
+      if (materials.summary) info.append(element('strong', 'rb-message', materials.summary + ' · 文件内容请在 TAPD 原单查看'))
       if (card.commit) info.append(element('code', '', '关联提交 · ' + card.commit))
-      if (card.pending) {
+      if (card.preparation || card.hold) {
+        info.append(element('p', 'rb-message', '请在运行队列或待我处理核对本单，处理后再移卡。'))
+      } else if (card.pending) {
         reconcile(view, issue, card, ref, version)
       } else if (handoff) {
         const release = input('', 120)
@@ -206,20 +365,25 @@ export function dialogs(dialog, request, reload, clearSelection, project, agent,
         if (initial && !['agent', 'plan', 'history'].includes(initial) && !options.includes(initial)) {
           info.append(element('strong', 'rb-message', '原操作已不适用，请重新选择当前可用的操作。'))
         }
-        const commit = input(card.commit || '', 160)
+        const branchCommit = item.integration?.commit === item.review?.commit ? item.integration?.branchCommit : ''
+        const commit = input(item.review?.integrated || branchCommit || item.review?.commit || card.commit || '', 160)
         const memo = element('textarea')
         memo.maxLength = 2000
         const label = element('span')
         const notes = element('label')
         notes.append(label, memo)
-        const commitField = field('关联提交或合并请求（可选）', commit)
-        info.append(field('本地操作', move), commitField, notes, element('small', '', '此操作仅记录在本地看板。'))
+        const commitField = field(item.review?.ref ? '已集成的完整提交编号（拣选后填新编号）' : '关联提交或合并请求（可选）', commit)
+        const testFailed = checkbox('已确认测试打回，记录到本次送验引用的经验中')
+        info.append(field('本地操作', move), commitField, notes, testFailed, element('small', '', '此操作仅记录在本地看板。'))
         const save = view.action('保存', () => view.saved('move', {
           card: ref, version, move: move.value, memo: memo.value, commit: commit.value,
+          testFailed: move.value === 'reject' && testFailed.firstChild.checked,
         }, '已保存 · ' + actions[move.value]))
         function selectMove() {
           label.textContent = hints[move.value]
           commitField.hidden = !['send', 'resend'].includes(move.value)
+          testFailed.hidden = move.value !== 'reject'
+          if (testFailed.hidden) testFailed.firstChild.checked = false
           const blocked = ['send', 'resend'].includes(move.value) && card.plan?.steps.some(step => !step.done)
           save.disabled = !!blocked
           save.textContent = blocked ? '请先完成检查清单' : actions[move.value]
@@ -349,7 +513,110 @@ export function dialogs(dialog, request, reload, clearSelection, project, agent,
     })
   }
 
-  return { detail, settings, preview, batches, dispose: cleanup,
+  // 预检只引导到对应字段。设置仍由原表单保存，演示窗口不能跳到真实项目。
+  function checkActions(view, line, name, state, board) {
+    const config = board.automation
+    const owner = board.settings.assignee
+    const links = row()
+    const projectLink = () => links.append(button('项目设置', () => settings(board, { back: view.remember() })))
+    function schedule(title, key, help) {
+      line.append(element('small', '', help))
+      links.append(button(title, () => {
+        const guide = { title, key, help, back: view.remember() }
+        if (!owner || owner === '@unassigned' || !config.local) {
+          settings(board, guide)
+          return
+        }
+        void automationSettings(panel, board, project(), signal, guide)
+      }))
+    }
+    switch (name) {
+      case '调度范围':
+        projectLink()
+        schedule('设置调度范围', 'scope', '先选代码项目和具体处理人，再选远端状态。标题关键词可留空。只有符合范围的工单才会自动领取。')
+        break
+      case '工作流':
+        schedule('设置工作流', 'workflow', '选择已有修复工作流，或保存时自动复用或创建手动工作流。')
+        break
+      case 'Figma':
+        schedule('设置设计导出', 'design', '勾选按需导出后，遇到包含 Figma 选区链接的工单才会读取设计。需要启用 Figma 插件并有选区访问权限。')
+        break
+      case '设备验证':
+        schedule('设置设备验证', 'device', '需要复测时，勾选「仅生成本地候选提交」，填写专用模拟器序列号并授权构建、安装和复测。只改源码可留空。')
+        break
+      case '自动接单':
+        schedule('设置自动接单', 'enabled', '勾选后，工作流触发时会同步并领取符合范围的工单。只想手选工单时保持关闭。')
+        break
+      case '等待回执':
+        schedule('设置等待时长', 'receipt', '填入分钟数。单次会话或设计导出超时后，本批暂停接新单，已领取的任务继续。填 0 关闭。')
+        break
+      case '视频逐帧':
+        schedule('设置帧数上限', 'frames', '按单限制视频分析帧数。填 0 关闭，超过上限的工单转人工处理。')
+        break
+      case '材料分析':
+        schedule('设置材料分析', 'media', '授权后可读取工单附件和正文图片并发给模型。请先确认材料已脱敏。')
+        break
+      case '后台保护':
+        schedule('设置后台保护', 'protection', '可分别选择重复失败时请求中断，以及自动核验并清理无改动的临时工作区。')
+        break
+      case 'Git':
+      case 'Codex':
+      case 'Codex 与 Git':
+        projectLink()
+        break
+      case '未结预留':
+        if (state === 'warn') links.append(button('查看运行队列', view.dismiss))
+        break
+      case 'TAPD 目录':
+        if (state !== 'pass') line.append(element('small', '', '关闭检查后可在运行队列点击「同步 TAPD」，同步完成后再检查。'))
+        break
+      case '附件登录': {
+        const steps = element('details', 'rb-advanced')
+        steps.append(element('summary', '', '如何切换登录方式'), element('small', '',
+          '在 Apps 的「已连接」中找到 TAPD，打开连接管理，选择 API 登录。返回看板后点击「重新连接」。仅手选本地材料时可以继续扫码登录。'))
+        line.append(steps)
+        break
+      }
+    }
+    if (links.childElementCount) {
+      links.classList.add('rb-jump')
+      line.firstChild.append(links)
+    }
+  }
+
+  return { panel, detail, settings, preview, batches, dispose: cleanup,
+    async preflight(board) {
+      const view = panel('运行前检查')
+      view.body.classList.add('rb-preflight')
+      const status = element('strong', '', '正在读取调度配置和本地目录…')
+      view.body.append(status)
+      let completed = false
+      await view.run(async () => {
+        const { checks } = await request('preflight', { revision: board.automation.revision })
+        const blocked = checks.filter(check => check.state === 'block').length
+        status.textContent = blocked ? '有 ' + blocked + ' 项需要先处理' : '已检查项未发现阻塞'
+        view.body.append(element('small', '', '本次只读快照，不同步、不预留、不启动任务。未检查项请在运行前另行核实。'))
+        for (const { name, state, detail } of checks) {
+          const line = section(name, element('span', { pass: 'rb-ok', warn: 'rb-message', block: 'rb-error' }[state] || '',
+            ({ pass: '通过', warn: '注意', block: '阻塞', info: '说明' })[state] + ' · ' + detail))
+          if (!demo) checkActions(view, line, name, state, board)
+          view.body.append(line)
+        }
+        completed = true
+      })
+      if (!completed) status.textContent = '未完成检查'
+    },
+    scheduling(board, guide) {
+      if (!board.settings.assignee || board.settings.assignee === '@unassigned') {
+        return settings(board, guide || { key: 'scope', title: '调度设置', help: '请核对工作流和筛选范围。' })
+      }
+      return automationSettings(panel, board, project(), signal, guide)
+    },
+    control: (board, op, single) => runControls(panel, board, op, project(), signal, single),
+    checkRun: (item, kind) => checkRun(panel, item, project(), signal, kind),
+    integrate: items => integrateApproved(panel, items, project(), request),
+    review: (item, kind) => reviewForm(panel, request, item, kind, agent, project(), signal),
+    compare: item => { comparePatches(panel, request, item); dialog.classList.add('rb-inspector') },
     dispatch: items => dispatch(panel, request, project(), items, signal, agent),
   }
 }

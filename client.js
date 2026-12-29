@@ -1,8 +1,11 @@
+import { demoPage } from './client.modules/demoPage.js'
+import { reviewDesk } from './client.modules/desk.js'
+import { deskStyles } from './client.modules/deskStyle.js'
 import { observeAgent, columnFor, nextAction, orderCards, renderSummary, decorateCard } from './client.modules/activity.js'
 import { laneView } from './client.modules/columns.js'
 import { styles } from './client.modules/style.js'
 import { dialogs } from './client.modules/dialogs.js'
-import { element, row, button, field, choice, checkbox, ticket, when, stages, actions, ownersOf } from './client.modules/ui.js'
+import { element, row, button, choice, checkbox, ticket, when, stages, actions, ownersOf } from './client.modules/ui.js'
 
 export const inject = ['slots', 'shell']
 
@@ -12,9 +15,17 @@ const pinKey = 'pinToNavigation'
 export async function apply(ctx) {
   const pinned = (await ctx.storage.get(pinKey).catch(() => false)) === true
   function mount(props) {
-    const view = page(ctx, props, pinned)
-    const dispose = ctx.effect(() => view.dispose)
-    return { node: view.node, dispose, restoreOnReturn: true }
+    // 切换时销毁原页面的订阅和请求，避免迟到的响应或快捷键影响另一种模式。
+    const node = element('div', 'rb-mount')
+    let view
+    function show(demo) {
+      view?.dispose()
+      view = demo ? demoPage(() => show(false)) : page(ctx, props, pinned, () => show(true))
+      node.replaceChildren(view.node)
+    }
+    show(false)
+    const dispose = ctx.effect(() => () => view.dispose())
+    return { node, dispose, restoreOnReturn: true }
   }
   const render = () => mount({})
   render.openOnConnect = true
@@ -53,7 +64,7 @@ function navigation(ctx, pinned) {
   return row(pin, status, reload)
 }
 
-function page(ctx, { sidebar, closeSidebar = () => {} }, pinned) {
+function page(ctx, { closeSidebar = () => {} }, pinned, enterDemo) {
   const node = element('section', 'rb-page')
   const side = element('div', 'rb-side')
   const head = element('div', 'rb-head')
@@ -61,13 +72,12 @@ function page(ctx, { sidebar, closeSidebar = () => {} }, pinned) {
   const modal = element('dialog', 'rb-modal')
   const feedback = element('div')
   feedback.setAttribute('role', 'status')
-  node.append(element('style', '', styles), head, content, modal)
-  // Apps 的侧栏属于应用目录，嵌入时将项目工具放在看板内。
-  if (sidebar) sidebar.append(side)
-  else side.classList.add('rb-inline')
+  node.append(element('style', '', styles + deskStyles), modal)
+  const catalog = element('div', 'rb-catalog')
+  catalog.append(head, content)
   const lifetime = new AbortController()
   let session, project, writable, board, loading = false
-  let view = 'board'
+  let view = 'list'
   const selected = new Map()
 
   async function request(action, data = {}) {
@@ -92,7 +102,15 @@ function page(ctx, { sidebar, closeSidebar = () => {} }, pinned) {
     if (!loading && board && !lanes.dragging() && !modal.open) render()
   })
   modal.addEventListener('close', () => { if (board && !loading && !modal.open && !lifetime.signal.aborted) render() })
-  const popups = dialogs(modal, request, notice => load(false, notice), () => selected.clear(), () => project, agent, lifetime.signal)
+  const popups = dialogs(modal, request, async (notice, target) => {
+    const before = project
+    const refreshed = await load(false, notice)
+    if (target && project === before && !lifetime.signal.aborted &&
+        board?.items.some(item => item.id === target.id && item.review?.kind === target.kind)) {
+      desk.go(target.page, target.id)
+    }
+    if (before === project) return refreshed
+  }, () => selected.clear(), () => project, agent, lifetime.signal)
   const lanes = laneView(content, ctx.storage, popups.detail)
   const metrics = element('div', 'rb-metrics')
   const group = choice('分组', [['', '不分组'], ['owner', '按处理人分组'], ['status', '按远端状态分组'], ['tag', '按首标签分组']], '')
@@ -110,22 +128,27 @@ function page(ctx, { sidebar, closeSidebar = () => {} }, pinned) {
     render()
   }
   const projects = choice('TAPD 项目', [], '')
-  const settings = button('项目设置', () => popups.settings(board.settings, board.items))
+  const settings = button('项目设置', () => popups.settings(board))
   const refresh = button('重新连接', connect)
-  const sync = button('同步 TAPD', () => load(true))
+  const sync = button('同步 TAPD', () => load(true), 'fx-btn-primary')
   const fullSync = button('完整同步', () => { closeSidebar(); void load(true, '', true) })
-  const queue = button('分配任务', () => popups.dispatch(visible()), 'fx-btn-ghost')
+  const queue = button('分配任务', () => {
+    const owner = board.settings.assignee
+    const scope = catalog.hidden ? board.items.filter(item => !owner ||
+      (owner === '@unassigned' ? !ownersOf(item).length : ownersOf(item).includes(owner))) : visible()
+    popups.dispatch(scope)
+  }, 'fx-btn-ghost')
   // 早期宿主只提供关联会话，事项分发与项目草稿服务一同提供。
   const canDispatch = agent.mount && ctx.get('agent.projectDraft')
   queue.hidden = !canDispatch
   const batches = button('提测记录', () => popups.batches())
   const area = choice('显示范围', [['active', '活跃缺陷'], ['pending', '待核实'], ['archive', '已归档'], ['all', '全部缺陷']], 'active')
   const scope = element('small')
-  side.append(field('TAPD 项目', projects), scope, settings, queue, fullSync, refresh, active)
+  side.append(scope, settings, fullSync, navigation(ctx, pinned))
   const heading = element('div', 'rb-grow')
-  const title = element('h1', '', '修复看板')
+  const title = element('h1', '', '全部工单')
   const stamp = element('small')
-  heading.append(title, stamp)
+  heading.append(title)
   const search = element('input')
   search.type = 'search'
   search.placeholder = '搜索工单、标签、计划、提交或版本'
@@ -172,9 +195,12 @@ function page(ctx, { sidebar, closeSidebar = () => {} }, pinned) {
     popups.preview(cards, shown)
   }, 'fx-btn-primary')
   summary.append(totals, review, clear, selectAll, preview)
-  head.append(row(heading, switcher, batches, sync, navigation(ctx, pinned)))
-  if (!sidebar) head.append(side)
-  head.append(metrics, tools, summary, feedback)
+  const catalogActions = row()
+  catalogActions.classList.add('rb-catalog-actions')
+  head.append(row(heading, switcher, catalogActions), metrics, tools, summary)
+  const desk = reviewDesk({ node, catalog, side, projects, feedback, sync, refresh, queue, popups,
+    modal, render, signal: lifetime.signal, active, stamp, batches, enterDemo, focusCatalog: focus })
+  desk.reset()
   area.onchange = render
   search.oninput = render
   owners.onchange = status.onchange = phase.onchange = render
@@ -191,11 +217,13 @@ function page(ctx, { sidebar, closeSidebar = () => {} }, pinned) {
   }
 
   function message(text, cls = '') {
-    feedback.className = cls
+    feedback.className = 'rb-alert ' + cls
     feedback.textContent = text
   }
 
   function controls() {
+    if (!board) { desk.reset(!loading && !project); active.textContent = '' }
+    desk.lock(loading || !board, loading)
     projects.disabled = loading || !projects.options.length
     refresh.disabled = loading
     queue.disabled = settings.disabled = loading || !board
@@ -256,6 +284,7 @@ function page(ctx, { sidebar, closeSidebar = () => {} }, pinned) {
     try {
       const previous = board?.settings.assignee
       board = await request('board', { sync: syncNow, full })
+      board.projectLabel = projects.selectedOptions[0]?.text || project
       for (const item of board.items) item.stage ||= 'pending'
       options(label, board.items.flatMap(item => item.plan?.tags || []), '全部标签')
       void agent.refresh()
@@ -271,7 +300,7 @@ function page(ctx, { sidebar, closeSidebar = () => {} }, pinned) {
       if (previous === undefined || previous !== board.settings.assignee) owners.value = preferred
       else if (before === '@unassigned') owners.value = before
       options(status, board.items.map(item => item.status).filter(Boolean), '全部 TAPD 状态')
-      scope.textContent = [board.settings.repository, '提测目标 · ' + board.settings.target,
+      scope.textContent = ['提测目标 · ' + board.settings.target,
         writable ? '' : '当前授权只读'].filter(Boolean).join('  ·  ')
       stamp.textContent = projects.selectedOptions[0].text + ' · ' +
         (board.syncedAt ? '上次同步 ' + when(board.syncedAt) : '尚未同步')
@@ -280,6 +309,7 @@ function page(ctx, { sidebar, closeSidebar = () => {} }, pinned) {
       if (board.items.some(item => item.pending)) alerts.push('有提测结果待核实，请打开对应卡片回读')
       if (board.syncing) alerts.push('项目目录正在同步，请稍后刷新')
       message([notice, ...alerts].filter(Boolean).join(' · '), alerts.length ? 'rb-message' : 'rb-ok')
+      return board
     } catch (error) {
       // 连接变更时立即清空旧账户内容。普通刷新失败保留上次成功的目录。
       if (!board) {
@@ -326,6 +356,8 @@ function page(ctx, { sidebar, closeSidebar = () => {} }, pinned) {
     totals.textContent = '显示 ' + items.length + ' / ' + board.items.length + ' 张 · 归档 ' + archived +
       ' 张 · 已选 ' + selected.size + ' / 50 张' + (hidden ? '（含隐藏 ' + hidden + ' 张）' : '')
     clear.disabled = review.disabled = loading
+    selectAll.hidden = !available.length
+    preview.hidden = !available.length && !selected.size
     selectAll.disabled = loading || !writable || !available.some(item => !selected.has(item.id)) || selected.size >= 50
     clear.hidden = !selected.size
     preview.disabled = loading || !writable || !selected.size
@@ -372,6 +404,7 @@ function page(ctx, { sidebar, closeSidebar = () => {} }, pinned) {
     const quick = nextAction(item)
     const operation = item.archived ? (item.terminal ? '查看详情' : '恢复卡片') : item.pending ? '核实结果' : quick === 'agent' ? '查看进度' : actions[quick]
     const footer = row(button(operation, () => popups.detail(item, quick)))
+    footer.append(button('审阅', () => desk.inspect(item), 'fx-btn-ghost'))
     if (!item.archived && item.stage === 'verification') footer.append(button('退回', () => popups.detail(item, 'reject'), 'fx-btn-ghost'))
     node.append(meta, details, info, footer)
     decorateCard(node, item, compact, popups.detail, !!agent.mount)
@@ -385,15 +418,17 @@ function page(ctx, { sidebar, closeSidebar = () => {} }, pinned) {
     renderSummary(metrics, board.items, focus)
     active.textContent = !agent.mount ? 'Agent 未启用，可人工处理' :
       !agent.connected() ? 'Agent 状态暂不可用' : canDispatch ? 'Agent · 已连接' : 'Agent · 可查看关联会话'
-    const items = visible()
     for (const option of switcher.children) option.setAttribute('aria-pressed', String(option.value === view))
+    desk.draw(board)
+    if (catalog.hidden) return
+    const items = visible()
     if (!items.length) {
       content.className = 'rb-list'
       const why = board.items.length ? '当前筛选没有匹配的工单' :
         board.syncedAt ? '该项目目录暂无缺陷' : '点击「同步 TAPD」读取已有缺陷'
       const empty = element('div', 'rb-empty', why)
-      empty.append(element('br'), board.items.length ? button('查看全部', () => focus('all')) :
-        button('同步 TAPD', () => load(true)))
+      empty.append(board.items.length ? button('查看全部', () => focus('all')) :
+        button('同步 TAPD', () => load(true), 'fx-btn-primary'))
       content.replaceChildren(empty)
     } else {
       lanes.draw(items, view, phase.value, group.value, card, render)
@@ -401,6 +436,27 @@ function page(ctx, { sidebar, closeSidebar = () => {} }, pinned) {
     updateSelection(items)
   }
 
+  // 后台执行独立于页面。只在可见且无编辑操作时读变更序号，保留筛选与详情位置。
+  let refreshing = false
+  const poll = setInterval(async () => {
+    const snapshot = board
+    // 尚未创建工作流时，也要在设置页接收其他窗口保存的项目选择。
+    if (!snapshot || (!snapshot.automation?.workflow && !node.querySelector('.rb-options:not([hidden]),.rb-home:not([hidden])')) || refreshing || loading || modal.open || lanes.dragging() ||
+        document.hidden || !node.isConnected || !node.getClientRects().length) return
+    refreshing = true
+    try {
+      const pulse = await request('progress')
+      if (snapshot !== board || modal.open || lanes.dragging() || lifetime.signal.aborted ||
+          node.querySelector('input:focus,select:focus,textarea:focus')) return
+      if (pulse.sequence !== snapshot.automation.sequence) await load(false)
+      else if (!loading && snapshot.automation.running && !node.contains(document.activeElement)) desk.draw(board)
+    } catch {
+      if (!lifetime.signal.aborted && snapshot === board) message('无法刷新调度进度，请重新连接', 'rb-message')
+    } finally {
+      refreshing = false
+    }
+  }, 5000)
+  lifetime.signal.addEventListener('abort', () => clearInterval(poll), { once: true })
   void lanes.restore().then(() => { if (!lifetime.signal.aborted) void connect() })
   return { node, dispose() {
     lifetime.abort()
