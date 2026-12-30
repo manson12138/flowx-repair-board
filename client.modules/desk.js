@@ -189,11 +189,15 @@ function homeView(go, popups, sync, refresh, enterDemo, focusCatalog) {
     const auto = () => popups.scheduling(board, {
       key: 'enabled', title: '自动接单', help: '开启后仍需工作流触发。保存前请核对项目、处理人和调度范围。',
     })
-    modes[2](config.enabled ? '已开启，工作流触发时领取符合条件的工单。' : '工作流触发时自动同步并领取匹配的工单。', connected ? '配置自动化' : '先选项目', connected ? auto : project)
+    const intake = !config.enabled ? '配置定时任务和连续接单，候选结果统一审阅。' :
+      config.nextRun ? '下次接单（本机时间）' + when(config.nextRun) :
+      config.schedule && !config.scheduled ? '定时未启用，请检查调度设置。' : '已允许自动接单，可在运行队列查看进度。'
+    modes[2](intake, connected ? '配置自动化' : '先选项目', connected ? auto : project)
     // 有未决结果时优先交给用户确认，避免提示重复执行或把正常结束误报为通过。
     const first = groups[0][0]
     const last = config.last
-    if (first) suggest('有 ' + groups[0].length + ' 张工单需要你处理', reviewStatus(first) + ' · ' + ticket(first), '去处理', inspect)
+    if (last?.fault && !config.enabled) suggest('自动接单已暂停', last.reason, '核对运行队列', queue)
+    else if (first) suggest('有 ' + groups[0].length + ' 张工单需要你处理', reviewStatus(first) + ' · ' + ticket(first), '去处理', inspect)
     else if (config.running || running.length) {
       const current = running[0]
       const since = current?.preparation?.at || current?.agent?.created || last?.at
@@ -264,7 +268,7 @@ export function reviewDesk({ node, catalog, side, projects, feedback, sync, refr
   const schedulingLabel = element('small')
   options.append(element('h2', '', '设置'), stamp, side, row(scheduling, schedulingLabel))
   if (demo) section(options, '演示范围', '仅使用当前窗口内的虚构数据。调度参数只读，退出即清空。')
-  else section(options, '执行权限', '自动接单默认关闭。定时触发由 Flowx 管理。独立工作区的合并由宿主审批，审批会改变目标分支。看板不自动推送或提测。')
+  else section(options, '执行权限', '自动接单默认关闭。可在调度设置配置定时和连续接单。独立工作区的合并由宿主审批，审批会改变目标分支。看板不自动推送或提测。')
   section(options, '修复策略', '优先定位共享逻辑，按需补充设计或运行证据。20 分钟仅用于观察效率，缺依据时交由人工处理。')
   section(options, '反馈范围', '经验默认停用。确认后按同项目计划标签匹配。无标签时可按指定标题短语引用，最多三条。')
   let inspecting, page = startPage, selected, tab = 0, shown = [], position = 0, project, previous
@@ -550,7 +554,9 @@ export function reviewDesk({ node, catalog, side, projects, feedback, sync, refr
     const config = board.automation
     scheduling.onclick = () => popups.scheduling(board)
     schedulingLabel.textContent = !config.workflow ? '尚未配置' : !config.assignee || config.assignee !== board.settings.assignee ? '请重新确认调度设置' : [
-      config.enabled ? '允许自动接单' : '自动接单关闭', config.running && '批次运行中', '并发 ' + config.concurrency,
+      config.enabled ? '允许自动接单' : '自动接单关闭', config.enabled && config.continuous && '连续接单',
+      config.schedule && (config.scheduled ? '定时已开启' : '定时未开启'),
+      config.nextRun && '下次（本机时间）' + when(config.nextRun), config.running && '批次运行中', '并发 ' + config.concurrency,
     ].filter(Boolean).join(' · ')
     const order = ['待核对提交', '待审阅', '待核实', '需接管', '等待确认', '待验收']
     const groups = [
@@ -583,6 +589,9 @@ export function reviewDesk({ node, catalog, side, projects, feedback, sync, refr
       item.review.commit !== item.integration?.commit && item.stage !== 'verification')), 'fx-btn-primary'), batches)
     if (page === 2) actions.append(button('运行前检查', () => popups.preflight(board)))
     if (page === 2 && !demo) {
+      if (config.enabled && !config.running && (config.continuous || config.schedule)) {
+        actions.append(button('立即接单', () => popups.control(board, 'intake')))
+      }
       if (config.running || config.enabled) actions.append(button('暂停接单', () => popups.control(board, 'pause')))
       if (config.workflow && config.assignee && config.assignee === board.settings.assignee && !config.running) actions.append(button('手选执行', () => popups.control(board, 'start'), 'fx-btn-primary'))
       actions.append(button('调度设置', () => popups.scheduling(board), 'fx-btn-ghost'), queue)

@@ -1,3 +1,4 @@
+import { intakeSchedule, intakeOpen, saveTimer, timerMatches } from './schedule.mjs'
 import { collectMedia, suppliedMedia, mediaToolsAvailable, mediaNotice, analyzeVideos } from './media.mjs'
 import { cleanupWorkspaces, watchFailures } from './supervision.mjs'
 import { randomUUID } from 'node:crypto'
@@ -10,6 +11,7 @@ import { candidateRequest, deviceRequest, deviceEvidence, designRequest, readRep
 
 const defaults = { revision: 0, enabled: false, design: false, limit: 3, concurrency: 1, stopMinutes: 0 }
 const manualPrefix = 'repair-board-'
+const intakePrefix = 'repair-intake-'
 
 // 列表、保存和实际执行共用同一图约束，排除其他项目、未完成画布和附加步骤。
 function repairWorkflow(definition, project) {
@@ -58,7 +60,7 @@ function resolveWorkflow(ctx, project) {
 
 function validateSettings(input, owner) {
   const local = note(input.local, 160)
-  const workflow = note(input.workflow, 160)
+  const workflow = note(input.workflow ?? '', 160)
   const status = note(input.status, 120)
   const titleContains = note(input.titleContains ?? '', 120)
   const { limit, concurrency } = input
@@ -79,7 +81,9 @@ function validateSettings(input, owner) {
   requireBoard(Number.isInteger(receiptMinutes) && receiptMinutes >= 0 && receiptMinutes <= 720, '回执等待时间请填 0 至 720 分钟')
   const videoFrames = input.videoFrames ?? 0
   requireBoard(Number.isInteger(videoFrames) && videoFrames >= 0 && videoFrames <= 10800, '每单视频授权请填 0 至 10800 帧')
-  return { local, workflow, status, titleContains, videoFrames, limit, concurrency, stopMinutes, batchMinutes, candidate, emulator, assignee: owner,
+  const schedule = intakeSchedule(input.schedule)
+  const continuous = input.continuous === true
+  return { schedule, continuous, local, workflow, status, titleContains, videoFrames, limit, concurrency, stopMinutes, batchMinutes, candidate, emulator, assignee: owner,
     receiptMinutes, media: input.media === true, cleanup: input.cleanup === true, stopRepeats: input.stopRepeats === true,
     enabled: input.enabled === true, design: input.design === true }
 }
@@ -213,8 +217,13 @@ export function automation(ctx, projects, partition) {
   const notify = prefix => changes.set(prefix, sequence(prefix) + 1)
   const config = prefix => storage.get('automation/' + prefix) ?? defaults
   function save(prefix, value) {
+    const before = config(prefix)
     storage.set('automation/' + prefix, value)
     notify(prefix)
+    // 先持久化授权，定时服务故障时也不能继续按旧权限接单。
+    if (before.schedule && (!value.schedule || !value.enabled) && timerMatches(ctx, before.timer)) {
+      ctx.definitions.setTriggersEnabled(before.timer.id, false)
+    }
   }
   const owner = prefix => storage.get('settings/' + prefix)?.assignee
   const active = prefix => batches.has(prefix) || [...selected.values()].some(plan => plan.prefix === prefix)
@@ -286,9 +295,12 @@ export function automation(ctx, projects, partition) {
 
   function pause(prefix) {
     const before = config(prefix)
-    if (before.workflow) save(prefix, { ...before, enabled: false, revision: before.revision + 1 })
     const batch = batches.get(prefix)
-    if (batch) batch.paused = true
+    if (batch) {
+      batch.paused = true
+      batch.reason ||= '已暂停接单，已领取的工单继续处理'
+    }
+    if (before.workflow) save(prefix, { ...before, enabled: false, revision: before.revision + 1 })
   }
 
   // 仅读取已同步目录，取第一张可调度工单验证绑定。空队列时不伪造工单或触发同步。
@@ -354,6 +366,10 @@ export function automation(ctx, projects, partition) {
       lease ? '存在设备占用记录，请在队列核对' : '未发现看板占用，未探测设备在线状态')
     add('自动接单', active(prefix) ? 'warn' : 'info', active(prefix) ? '有批次运行或等待启动' :
       settings.enabled ? '已允许接单，仍需工作流触发' : '当前关闭，预检不会开启')
+    if (settings.schedule) {
+      const ready = timerMatches(ctx, settings.timer) && ctx.get('schedule') && ctx.definitions.triggersEnabled(settings.workflow)
+      add('看板定时', ready ? 'pass' : 'warn', ready ? '定时触发已开启 · ' + settings.schedule.timezone : '定时未启用或画布已变化，请核对调度设置')
+    }
     add('等待回执', 'info', settings.receiptMinutes ? '单次调用等待 ' + settings.receiptMinutes + ' 分钟后停止本批接新单' : '未设置等待保护')
     const grant = await ctx.apps.connection('tapd')
     fresh()
@@ -387,10 +403,31 @@ export function automation(ctx, projects, partition) {
       requireBoard(input.owner === owner(prefix), '默认处理人已变化，请刷新')
       const next = validateSettings(input, owner(prefix))
       checkLocal(project, next.local)
-      if (!next.workflow) next.workflow = resolveWorkflow(ctx, project)
+      next.timer = before.timer
+      if (next.schedule) {
+        next.timer = saveTimer(ctx, project, before.timer, next.schedule)
+        next.workflow = next.timer.id
+      } else if (!next.workflow || next.workflow === before.timer?.id) {
+        next.workflow = resolveWorkflow(ctx, project)
+      }
       checkWorkflow(ctx, project, next.workflow)
       save(prefix, { ...next, revision: before.revision + 1 })
+      if (next.schedule && next.enabled) {
+        try { ctx.definitions.setTriggersEnabled(next.workflow, true) }
+        catch {
+          pause(prefix)
+          requireBoard(false, '定时触发未开启，已暂停接单，请重新读取设置')
+        }
+      }
       return { saved: true }
+    }
+    if (id === 'intake') {
+      requireBoard(before.enabled && (before.schedule || before.continuous) && before.assignee &&
+        before.assignee === owner(prefix), '请先保存自动接单范围')
+      requireBoard(intakeOpen(before.schedule), '当前不在设置的接单时段')
+      checkWorkflow(ctx, project, before.workflow)
+      current()
+      return launch(before, { prefix })
     }
     requireBoard(id === 'start' && before.assignee && before.assignee === owner(prefix) && before.workflow, '请先更新调度设置')
     checkWorkflow(ctx, project, before.workflow)
@@ -411,9 +448,15 @@ export function automation(ctx, projects, partition) {
       const card = storage.get(prefix + issue) ?? emptyCard()
       requireBoard(card.revision === revision && !card.hold && !card.preparation && !card.pending && canSchedule(card, true), '所选卡片有变化，请刷新')
     }
-    const runId = manualPrefix + randomUUID()
     current()
-    const plan = { cards, material, prefix, revision: before.revision, expires: Date.now() + 60000 }
+    return launch(before, { cards, material, prefix })
+  }
+
+  // 显式启动也保留一次性预留，防止工作流排队期间重复点击或切换授权。
+  async function launch(before, selection) {
+    const { prefix } = selection
+    const runId = (selection.cards ? manualPrefix : intakePrefix) + randomUUID()
+    const plan = { ...selection, revision: before.revision, expires: Date.now() + 60000 }
     selected.set(runId, plan)
     notify(prefix)
     const timer = setTimeout(() => { if (selected.delete(runId)) notify(prefix) }, 60000)
@@ -436,12 +479,19 @@ export function automation(ctx, projects, partition) {
     const plan = selected.get(exec.runId)
     if (plan) { selected.delete(exec.runId); notify(plan.prefix) }
     const manual = exec.runId.startsWith(manualPrefix)
-    requireBoard(manual ? plan?.prefix === prefix && plan.revision === settings.revision && plan.expires >= Date.now()
-      : settings.enabled, '尚未开放调度或本次选择已过期')
+    if (manual || exec.runId.startsWith(intakePrefix)) {
+      requireBoard(plan?.prefix === prefix && plan.revision === settings.revision && plan.expires >= Date.now(),
+        '本次选择已过期，请重新启动')
+    }
+    requireBoard(manual || settings.enabled, '尚未开放调度或本次选择已过期')
     requireBoard(settings.assignee && settings.workflow && settings.workflow === exec.workflow.definitionId && owner(prefix) === settings.assignee,
       '工作流或负责人已变化，请重新设置')
     checkWorkflow(ctx, project, settings.workflow)
-    const scope = { ...settings, project, media: settings.media || Boolean(plan?.material) }
+    const automatic = !manual && Boolean(settings.continuous || settings.schedule)
+    if (automatic && settings.schedule) {
+      requireBoard(timerMatches(ctx, settings.timer), '定时工作流已变化，请重新保存调度设置')
+    }
+    const scope = { ...settings, project, candidate: automatic ? true : settings.candidate, media: settings.media || Boolean(plan?.material) }
     const batch = { id: randomUUID(), paused: false, failed: true, failedSelections: new Set(), exporting: new Map(),
       deadline: settings.batchMinutes ? Date.now() + 60000 * settings.batchMinutes : undefined }
     const rows = []
@@ -455,6 +505,21 @@ export function automation(ctx, projects, partition) {
       exec.signal.throwIfAborted()
       requireBoard(ctx.apps.isCurrent('tapd', grant), '连接已变更')
     }
+    // 先关闭后续触发授权，其他并发工单即使还在等待审批也不会造成下一轮派发。
+    function haltIntake(reason) {
+      batch.paused = true
+      batch.reason ||= reason
+      if (!automatic) return
+      try {
+        if (config(prefix).revision !== settings.revision) return
+        batch.fault = true
+        pause(prefix)
+      } catch {
+        // 回执超时也会从定时器进入，不能让宿主写入异常中断其他在途任务。
+        batch.reason = '本次已停止接单，未能确认后续调度关闭，请立即核对 Flowx 触发器'
+        notify(prefix)
+      }
+    }
     function accepting() {
       current()
       // 只限制新单，允许已领取的工单收尾。等待名额或读取详情后都重新核对时间。
@@ -462,10 +527,18 @@ export function automation(ctx, projects, partition) {
         batch.paused = true
         batch.reason = '本批接单时间已到'
       }
+      if (!manual && !batch.paused && !intakeOpen(settings.schedule)) {
+        batch.paused = true
+        batch.reason = '已到接单时段结束时间'
+      }
       return !batch.paused && config(prefix).revision === settings.revision && owner(prefix) === settings.assignee
     }
     try {
       current()
+      if (!accepting()) {
+        batch.failed = false
+        return { batch: batch.id, paused: true, rows }
+      }
       if (!manual) await projects.sync({ project, full: false }, exec.signal)
       current()
       batch.examples = projectLessons(storage, prefix)
@@ -474,7 +547,16 @@ export function automation(ctx, projects, partition) {
       const queue = manual ? plan.cards.keys() : ticketQueue(projects, storage, prefix, scope, current)
       try {
         for await (const id of queue) {
-          if (rows.length >= settings.limit || !accepting()) break
+          // 共用一次同步的去重队列，整批收尾后才放行下一批，空队列不轮询。
+          if (tasks.length >= settings.limit) {
+            if (manual || !settings.continuous) break
+            await Promise.all(tasks)
+            tasks.length = 0
+            const last = storage.get(lastKey)
+            storage.set(lastKey, { ...last, rows })
+            notify(prefix)
+          }
+          if (!accepting()) break
           const release = await lanes.acquire(exec.signal)
           let started = false
           try {
@@ -483,7 +565,7 @@ export function automation(ctx, projects, partition) {
             const issue = await projects.detail({ project, kind: 'bug', issue: id })
             const card = storage.get(key) ?? emptyCard()
             if (!accepting()) break
-            const ref = plan?.cards.get(id)
+            const ref = plan?.cards?.get(id)
             if (!eligible(card, issue, scope, id, manual) || (manual && (ref?.revision !== card.revision ||
                 ref.title !== issue.title || ref.updated !== issue.updated))) {
               if (manual) rows.push({ id, state: 'skipped' })
@@ -494,8 +576,13 @@ export function automation(ctx, projects, partition) {
             const row = { id, state: 'check' }
             rows.push(row)
             const lane = { release }
-            tasks.push(processTicket({ prefix, key, issue, card, row, batch, scope, exec, agent, grant, current, lane, lanes, supplied: plan?.material })
+            tasks.push(processTicket({ prefix, key, issue, card, row, batch, scope, exec, agent, grant, current, haltIntake, lane, lanes, supplied: plan?.material })
               .catch(() => { batch.paused = true })
+              .then(() => {
+                if (automatic && row.state === 'check') {
+                  haltIntake('#' + id + ' 执行异常，自动接单已暂停，请核对运行队列')
+                }
+              })
               .finally(() => lane.release?.()))
             started = true
           } finally {
@@ -510,14 +597,15 @@ export function automation(ctx, projects, partition) {
       return { batch: batch.id, paused: batch.paused, rows }
     } finally {
       batches.delete(prefix)
+      if (automatic && batch.failed) haltIntake('运行中断，已暂停自动接单，请核对工作流与工单')
       notify(prefix)
       const last = storage.get(lastKey)
-      if (last?.run === exec.runId) storage.set(lastKey, { ...last, rows, ended: Date.now(), paused: batch.paused, reason: batch.reason, failed: batch.failed })
+      if (last?.run === exec.runId) storage.set(lastKey, { ...last, rows, ended: Date.now(), paused: batch.paused, reason: batch.reason, fault: batch.fault, failed: batch.failed })
     }
   }
 
   // 没有设计缺口时只调用一次。只有在第一轮明确要求选区时才导出并续聊。
-  async function processTicket({ prefix, key, issue, card, row, batch, scope, exec, agent, grant, current, lane, lanes, supplied }) {
+  async function processTicket({ prefix, key, issue, card, row, batch, scope, exec, agent, grant, current, haltIntake, lane, lanes, supplied }) {
     const controller = new AbortController()
     const signal = AbortSignal.any([exec.signal, controller.signal])
     const taskKey = ['repair', scope.project, issue.id, batch.id].join(':')
@@ -573,8 +661,7 @@ export function automation(ctx, projects, partition) {
       const deadline = Date.now() + delay
       function pauseIntake() {
         if (batch.paused || signal.aborted) return
-        batch.paused = true
-        batch.reason = '#' + issue.id + ' 等待' + name + '回执达到 ' + scope.receiptMinutes + ' 分钟，已停止本批接新单'
+        haltIntake('#' + issue.id + ' 等待' + name + '回执达到 ' + scope.receiptMinutes + ' 分钟，已停止本批接新单')
         notify(prefix)
       }
       const watch = setTimeout(pauseIntake, delay)
@@ -781,7 +868,12 @@ export function automation(ctx, projects, partition) {
   function summary(prefix) {
     const last = storage.get('automation-last/' + prefix)
     const batch = batches.get(prefix)
-    return { ...config(prefix), running: active(prefix), sequence: sequence(prefix),
+    const settings = config(prefix)
+    const scheduler = settings.schedule && ctx.get('schedule')
+    const scheduled = Boolean(scheduler && settings.enabled && timerMatches(ctx, settings.timer) &&
+      ctx.definitions.triggersEnabled(settings.workflow))
+    const nextRun = scheduled ? scheduler.nextRuns().get(settings.workflow) : undefined
+    return { ...settings, scheduled, nextRun, running: active(prefix), sequence: sequence(prefix),
       last: batch?.paused && batch.id === last?.id ? { ...last, paused: true, reason: batch.reason } : last }
   }
   return { config, setLocal, summary, executing, resumeCleanup, reconcile, preflight, control, run, pause, stop, sequence, notify, releaseDevice }

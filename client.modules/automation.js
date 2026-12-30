@@ -200,7 +200,7 @@ export function automationSettings(panel, board, project, signal, guide) {
   const picker = projectChoice(view, board, project, signal)
   const local = picker.select
   const workflow = choice('执行工作流', [['', '自动复用或创建手动工作流']], '')
-  if (config.workflow) workflow.add(new Option('已保存的工作流', config.workflow, true, true))
+  if (config.workflow && !config.schedule) workflow.add(new Option('已保存的工作流', config.workflow, true, true))
   const status = choice('待处理状态', [['', '请选择'], ...[...new Set([config.status, ...board.items.map(item => item.status)])]
     .filter(Boolean).map(value => [value, value])], config.status || (board.items.some(item => item.status === '新') ? '新' : ''))
   const filter = element('input')
@@ -234,6 +234,28 @@ export function automationSettings(panel, board, project, signal, guide) {
   emulator.value = config.emulator || ''
   const device = checkbox('授权使用此专用测试模拟器构建、安装、启动、诊断和复测')
   const enabled = checkbox('允许工作流自行同步并按以上条件接单', config.enabled)
+  const continuous = checkbox('连续接单 · 每批收尾后继续处理本次同步的剩余工单，直到清空或暂停', config.continuous)
+  const timed = checkbox('由看板管理定时任务', Boolean(config.schedule))
+  const timing = element('div', 'rb-form')
+  const clock = config.schedule
+  const frequency = choice('触发频率', [['0', '每天一次'], ...[5, 10, 15, 30, 60].map(n =>
+    [String(n), '每 ' + n + ' 分钟'])], String(clock?.interval ?? 30))
+  const zone = element('input')
+  zone.value = clock?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'
+  zone.maxLength = 80
+  const hours = Array.from({ length: 25 }, (_, i) => [String(i), String(i).padStart(2, '0') + ':00'])
+  const start = choice('开始小时', hours.slice(0, 24), String(clock?.start ?? 9))
+  const end = choice('结束小时', hours.slice(1), String(clock?.end ?? 18))
+  const minute = stop.cloneNode()
+  minute.max = '59'
+  minute.required = true
+  minute.value = String(clock?.minute ?? 0)
+  const daily = element('div', 'rb-form')
+  daily.append(field('每日开始小时内的分钟（0 至 59）', minute))
+  const plan = element('small')
+  plan.setAttribute('role', 'status')
+  timing.append(row(field('触发频率', frequency), field('时区', zone)),
+    row(field('开始小时', start), field('结束时间（不含）', end)), daily)
   const check = checkbox('允许向 Codex 提供工单和计划，按所选模式修复。候选模式允许写本地 Git 对象和独立引用，常规模式由我审批合并')
   // 切换模式或设备后重新确认，不能沿用其他目标的授权。
   function refreshMode() {
@@ -254,7 +276,28 @@ export function automationSettings(panel, board, project, signal, guide) {
   preview.setAttribute('role', 'status')
   const workflowHint = element('small')
   const workflowInfo = element('small')
+  // 定时任务使用独立画布，切换回普通工作流时保留原下拉选择。
+  function refreshSchedule() {
+    const timer = timed.firstChild.checked
+    timing.hidden = !timer
+    workflow.disabled = timer
+    daily.hidden = frequency.value !== '0'
+    minute.disabled = daily.hidden || !timer
+    check.firstChild.checked = false
+    plan.textContent = [
+      !enabled.firstChild.checked ? '自动接单已关闭，保存后不会自动执行。' :
+        timer ? '保存后按所选时区触发，需保持 Flowx 运行。到点停止接新单，已领取的继续。' : '可从 Flowx 触发，连续接单也可在运行队列立即启动。',
+      timer || continuous.firstChild.checked ? '自动任务仅生成本地候选，统一审阅后再集成和提测。手选仍按高级设置执行。' : '',
+    ].join('')
+    updateWorkflow()
+  }
+  for (const input of [enabled, timed, continuous, frequency, start, end, minute, zone]) input.oninput = refreshSchedule
   function updateWorkflow() {
+    if (timed.firstChild.checked) {
+      workflowHint.textContent = '保存时创建或更新看板专用定时工作流。'
+      workflowInfo.textContent = '关闭看板定时后可选择其他工作流。'
+      return
+    }
     const selected = workflow.selectedOptions[0]
     const automatic = [...workflow.options].find(option => option.value && !option.disabled && !option.dataset.schedule)
     workflowHint.textContent = workflow.value ? '执行工作流 · ' + selected.text :
@@ -264,12 +307,13 @@ export function automationSettings(panel, board, project, signal, guide) {
       '自动模式只复用当前项目的手动工作流，没有匹配项时新建。'
   }
   // 下拉框仅读取清单，实际保存时由宿主再次校验或创建，关闭表单不会写入。
-  updateWorkflow()
+  refreshSchedule()
   void view.request('automation', { operation: 'workflows', revision: config.revision }).then(({ items }) => {
     if (!view.body.isConnected || signal.aborted) return
     const previous = workflow.value
     workflow.options.length = 1
     for (const item of items) {
+      if (item.id === config.timer?.id) continue
       const option = new Option(item.title + (item.scheduled ? ' · 含定时触发' : ''), item.id)
       if (item.scheduled) option.dataset.schedule = 'yes'
       workflow.add(option)
@@ -300,13 +344,14 @@ export function automationSettings(panel, board, project, signal, guide) {
   updatePreview()
   view.body.append(element('strong', '', '默认处理人 · ' + owner), picker.root,
     row(field('远端状态', status), field('标题关键词（可选）', filter)),
-    row(field('每批上限', limit), field('并发上限', concurrency)), preview, workflowHint, advanced, enabled, check)
+    row(field('每批上限', limit), field('并发上限', concurrency)), preview,
+    element('h3', '', '自动接单'), enabled, continuous, timed, timing, plan, workflowHint, advanced, check)
   extra.append(field('执行工作流', workflow), workflowInfo,
     element('small', '', '实际并发还受宿主限制。20 分钟仅作提醒。'),
-    field('本批接单时长（分钟，0 表示不限）', batchTime),
+    field('每次触发接单总时长（分钟，0 表示不限）', batchTime),
     element('small', '', '从批次启动开始计时。到时不再领取新单，已接单的任务继续。'),
     field('单次等待回执（分钟，0 表示关闭）', receipt),
-    element('small', '', '单次 Agent 会话或设计导出迟迟未返回时，仅暂停本批接新单。包含宿主排队和审批，不含看板等待设备的时间。'),
+    element('small', '', '单次 Agent 会话或设计导出迟迟未返回时，暂停本次接单。包含宿主排队和审批，不含看板等待设备的时间。'),
     field('单张中断保护（分钟，0 表示不设上限）', stop),
     element('small', '', '包括宿主排队和审批时间。超限只请求中断，未核实的工作区需人工检查。'),
     stopRepeats, cleanup, element('h3', '', '代码与材料权限'),
@@ -350,7 +395,13 @@ export function automationSettings(panel, board, project, signal, guide) {
     try { picker.validate() } catch (error) { return flag(local, error.message) }
     if (!status.value) return flag(status, '请选择远端状态')
     if (Number(concurrency.value) > Number(limit.value)) return flag(concurrency, '并发上限不能超过每批上限')
-    if (workflow.selectedOptions[0]?.disabled) return flag(workflow, '请选择有效的工作流或自动模式')
+    if (timed.firstChild.checked) {
+      if (Number(end.value) <= Number(start.value)) return flag(end, '结束时间必须晚于开始小时')
+      if (!minute.validity.valid) return flag(minute, '请填写 0 至 59 的整数')
+      try { new Intl.DateTimeFormat('en', { timeZone: zone.value.trim() }) }
+      catch { return flag(zone, '请填写有效时区，例如 Asia/Shanghai') }
+    }
+    if (!timed.firstChild.checked && workflow.selectedOptions[0]?.disabled) return flag(workflow, '请选择有效的工作流或自动模式')
     for (const input of [batchTime, receipt, stop, frameLimit]) {
       if (!input.validity.valid) return flag(input, '请填写 0 至 ' + input.max + ' 的整数')
     }
@@ -366,6 +417,9 @@ export function automationSettings(panel, board, project, signal, guide) {
   const save = view.action('保存调度设置', () => {
     return view.saved('automation', {
       operation: 'save', revision: config.revision, local: local.value, workflow: workflow.value,
+      continuous: continuous.firstChild.checked,
+      schedule: timed.firstChild.checked ? { timezone: zone.value.trim(), interval: Number(frequency.value),
+        start: Number(start.value), end: Number(end.value), minute: daily.hidden ? 0 : Number(minute.value) } : undefined,
       status: status.value, titleContains: filter.value, limit: Number(limit.value), concurrency: Number(concurrency.value),
       design: design.firstChild.checked, enabled: enabled.firstChild.checked, checked: check.firstChild.checked,
       candidate: candidate.firstChild.checked, emulator: candidate.firstChild.checked ? emulator.value.trim() : '',
@@ -393,7 +447,15 @@ export function manualEligible(item, config) {
 export function runControls(panel, board, operation, project, signal, single) {
   const config = board.automation
   const pause = operation === 'pause'
-  const view = panel(pause ? '暂停接单' : '选择本次工单')
+  const intake = operation === 'intake'
+  const view = panel(pause ? '暂停接单' : intake ? '立即接单' : '选择本次工单')
+  if (intake) {
+    view.body.append(element('p', '', [config.assignee, config.status, config.titleContains || '不限标题',
+      '每批最多 ' + config.limit + ' 张', '并发 ' + config.concurrency, config.continuous ? '连续处理至队列清空' : '仅一批'].join(' · ')),
+    element('p', '', '按已保存的材料与设备授权执行，生成本地候选后等待统一审阅。不会自动集成或提测。'))
+    view.action('确认接单', () => view.saved('automation', { operation, revision: config.revision, checked: true }, '已请求自动接单'))
+    return
+  }
   if (pause) {
     view.body.append(element('p', '', '停止领取新单，已交给宿主的任务仍继续。后续自动接单需在调度设置重新开启。'))
     view.action('暂停接单', () => view.saved('automation', { operation, revision: config.revision }, '已暂停接单'))

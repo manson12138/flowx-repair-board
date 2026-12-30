@@ -1042,3 +1042,56 @@ test('标题留空时手选和自动接单仍核对处理人和状态', async ()
   await run()
   assert.deepEqual(calls.map(call => call.issue?.id), [items[0].id])
 })
+
+test('连续接单等待上一批结束，立即启动不可重复，正常转人工后继续', async () => {
+  const fixture = await setup({ settings: { continuous: true, limit: 1 }, answer: () => blocked })
+  const { runId } = await fixture.control({ operation: 'intake' })
+  await assert.rejects(fixture.control({ operation: 'intake' }))
+  const result = await fixture.run(runId)
+  assert.deepEqual(result.rows.map(row => row.state), ['handoff', 'handoff', 'handoff'])
+  assert.ok(fixture.calls.every(call => call.text.includes('本轮采用候选模式')))
+  await assert.rejects(fixture.run(runId))
+  assert.deepEqual((await fixture.run('another')).rows, [])
+})
+
+test('连续接单出现不明回执后不再派单，手选不扩展范围', async () => {
+  const fixture = await setup({ settings: { continuous: true, limit: 1 }, answer: () => ({}) })
+  const manual = await fixture.control({ operation: 'start', cards: [{ ...fixture.items[1], revision: 0 }] })
+  assert.equal((await fixture.run(manual.runId)).rows.length, 1)
+  assert.equal(fixture.runner.config(prefix).enabled, true)
+  assert.equal((await fixture.run()).rows.length, 1)
+  assert.equal(fixture.runner.config(prefix).enabled, false)
+  await assert.rejects(fixture.run('later'))
+})
+
+test('看板专用定时画布复用、改时、暂停，拒绝无效时段', async () => {
+  const { ctx, items, control, runner } = await setup()
+  const records = new Map()
+  let enabled = false
+  ctx.get = key => key === 'schedule' && { nextRuns: () => new Map() }
+  ctx.definitions = {
+    get: id => records.get(id), load: record => record,
+    saveGraph(spec, options) {
+      assert.equal(options.disableTriggers, true)
+      const record = { ...spec, graph: spec, revision: spec.nodes[1].config.cron }
+      records.set(spec.id, record)
+      return record
+    },
+    setTriggersEnabled(id, value) { assert.ok(records.has(id)); enabled = value },
+    triggersEnabled: () => enabled,
+  }
+  const schedule = { timezone: 'Asia/Shanghai', start: 9, end: 18, minute: 5, interval: 0 }
+  const input = { operation: 'save', enabled: true, owner: items[0].assignee, status: items[0].status,
+    local: 'fixture', limit: 2, concurrency: 1, schedule }
+  await assert.rejects(control({ ...input, schedule: { ...schedule, end: 9 } }))
+  assert.equal(records.size, 0)
+  await control(input)
+  const id = runner.config(prefix).workflow
+  assert.equal(records.get(id).revision, '5 9 * * *')
+  assert.equal(runner.summary(prefix).scheduled, true)
+  await control({ ...input, revision: 2, schedule: { ...schedule, interval: 15 } })
+  assert.equal(records.size, 1)
+  assert.equal(records.get(id).revision, '*/15 9-17 * * *')
+  await control({ operation: 'pause', revision: 3 })
+  assert.equal(enabled, false)
+})
